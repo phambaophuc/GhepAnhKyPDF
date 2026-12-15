@@ -218,7 +218,7 @@ fun PdfSignerScreen() {
                         )
                         Spacer(Modifier.height(8.dp))
                         Text(
-                            "Chọn "1. Ảnh gốc" để bắt đầu",
+                            "Chọn '1. Ảnh gốc' để bắt đầu",
                             fontWeight = FontWeight.SemiBold,
                             color = Color.DarkGray
                         )
