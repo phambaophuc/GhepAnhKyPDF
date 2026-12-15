@@ -54,6 +54,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.IntOffset
@@ -114,32 +115,31 @@ fun PdfSignerScreen() {
     var showSignatureDialog by remember { mutableStateOf(false) }
     var containerSize by remember { mutableStateOf(IntSize.Zero) }
 
-    val baseImagePicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
-    ) { uri: Uri? ->
-        uri?.let {
-            loadBitmapWithExif(context, it)?.let { bmp ->
-                pageBitmaps.clear()
-                placementsByPage.clear()
-                pageBitmaps.add(bmp)
-                currentPageIndex = 0
-            }
-        }
-    }
-
-    val pdfDocumentPicker = rememberLauncherForActivityResult(
+    // Nút gộp: chọn được cả file ảnh lẫn file PDF trong cùng một trình chọn tệp
+    val documentOrImagePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         uri?.let {
-            val pages = renderPdfPagesToBitmaps(context, it)
-            if (pages.isNotEmpty()) {
-                pageBitmaps.clear()
-                placementsByPage.clear()
-                pageBitmaps.addAll(pages)
-                currentPageIndex = 0
-                Toast.makeText(context, "Đã tải PDF (${pages.size} trang)", Toast.LENGTH_SHORT).show()
+            val mimeType = context.contentResolver.getType(it) ?: ""
+            if (mimeType.startsWith("image/")) {
+                loadBitmapWithExif(context, it)?.let { bmp ->
+                    pageBitmaps.clear()
+                    placementsByPage.clear()
+                    pageBitmaps.add(bmp)
+                    currentPageIndex = 0
+                    Toast.makeText(context, "Đã tải ảnh gốc", Toast.LENGTH_SHORT).show()
+                }
             } else {
-                Toast.makeText(context, "Không thể đọc tệp PDF này", Toast.LENGTH_SHORT).show()
+                val pages = renderPdfPagesToBitmaps(context, it)
+                if (pages.isNotEmpty()) {
+                    pageBitmaps.clear()
+                    placementsByPage.clear()
+                    pageBitmaps.addAll(pages)
+                    currentPageIndex = 0
+                    Toast.makeText(context, "Đã tải PDF (${pages.size} trang)", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(context, "Không thể đọc tệp này", Toast.LENGTH_SHORT).show()
+                }
             }
         }
     }
@@ -187,58 +187,41 @@ fun PdfSignerScreen() {
                 .padding(horizontal = 12.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+            // 1 hàng 3 nút gọn gàng: Chọn tài liệu (Ảnh/PDF) | Chèn ảnh | Ký tay
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Button(
                     onClick = {
-                        baseImagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                        documentOrImagePicker.launch(arrayOf("image/*", "application/pdf"))
                     },
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(10.dp),
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp)
-                ) {
-                    Icon(Icons.Default.Description, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("1. Ảnh gốc", fontSize = 13.sp)
-                }
-
-                FilledTonalButton(
-                    onClick = {
-                        pdfDocumentPicker.launch(arrayOf("application/pdf"))
-                    },
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(1.2f),
                     shape = RoundedCornerShape(10.dp),
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp)
                 ) {
                     Icon(Icons.Default.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("Mở file PDF", fontSize = 13.sp)
+                    Text("Chọn tài liệu", fontSize = 13.sp)
                 }
-            }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
                 FilledTonalButton(
                     onClick = {
                         overlayPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                     },
                     modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(10.dp),
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 9.dp)
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp)
                 ) {
                     Icon(Icons.Default.AddPhotoAlternate, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("Chèn ảnh / chữ ký", fontSize = 13.sp)
+                    Text("Chèn ảnh", fontSize = 13.sp)
                 }
 
                 FilledTonalButton(
                     onClick = { showSignatureDialog = true },
                     shape = RoundedCornerShape(10.dp),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 9.dp)
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
                 ) {
                     Icon(Icons.Default.Draw, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(4.dp))
@@ -299,7 +282,7 @@ fun PdfSignerScreen() {
                         )
                         Spacer(Modifier.height(8.dp))
                         Text(
-                            "Chọn '1. Ảnh gốc' hoặc 'Mở file PDF' để bắt đầu",
+                            "Chọn 'Chọn tài liệu' (ảnh hoặc PDF) để bắt đầu",
                             fontWeight = FontWeight.SemiBold,
                             color = Color.DarkGray,
                             textAlign = TextAlign.Center
@@ -319,7 +302,7 @@ fun PdfSignerScreen() {
                     )
                     val fittedW = (activePage.width * scaleFit).roundToInt()
                     val fittedH = (activePage.height * scaleFit).roundToInt()
-                    val density = androidx.compose.ui.platform.LocalDensity.current
+                    val density = LocalDensity.current
 
                     Box(
                         modifier = Modifier
