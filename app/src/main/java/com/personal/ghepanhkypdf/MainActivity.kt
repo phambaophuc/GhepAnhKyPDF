@@ -9,9 +9,11 @@ import android.graphics.Color as AndroidColor
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.pdf.PdfDocument
+import android.graphics.pdf.PdfRenderer
 import android.media.ExifInterface
 import android.net.Uri
 import android.os.Bundle
+import android.os.ParcelFileDescriptor
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -28,10 +30,13 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AddPhotoAlternate
+import androidx.compose.material.icons.filled.ChevronLeft
+import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Draw
 import androidx.compose.material.icons.filled.PictureAsPdf
+import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -58,8 +63,17 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import java.io.File
 import java.io.FileOutputStream
+import kotlin.math.abs
 import kotlin.math.min
 import kotlin.math.roundToInt
+
+data class OverlayPlacement(
+    val normX: Float = 0.65f,
+    val normY: Float = 0.78f,
+    val widthRatio: Float = 0.35f,
+    val rotationDeg: Float = 0f,
+    val alpha: Float = 1f
+)
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -82,27 +96,50 @@ class MainActivity : ComponentActivity() {
 fun PdfSignerScreen() {
     val context = LocalContext.current
 
-    var baseBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    val pageBitmaps = remember { mutableStateListOf<Bitmap>() }
+    var currentPageIndex by remember { mutableIntStateOf(0) }
+
     var rawOverlayBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var processedOverlayBitmap by remember { mutableStateOf<Bitmap?>(null) }
-
-    // Tọa độ chuẩn hóa (0..1) theo khung ảnh gốc
-    var normX by remember { mutableFloatStateOf(0.65f) }
-    var normY by remember { mutableFloatStateOf(0.78f) }
-    var overlayWidthRatio by remember { mutableFloatStateOf(0.35f) }
-    var rotationDeg by remember { mutableFloatStateOf(0f) }
-    var overlayAlpha by remember { mutableFloatStateOf(1f) }
     var removeWhiteBg by remember { mutableStateOf(false) }
+
+    val placementsByPage = remember { mutableStateMapOf<Int, OverlayPlacement>() }
+
+    val currentPlacement = placementsByPage[currentPageIndex] ?: OverlayPlacement()
+    fun updateCurrentPlacement(transform: (OverlayPlacement) -> OverlayPlacement) {
+        val base = placementsByPage[currentPageIndex] ?: OverlayPlacement()
+        placementsByPage[currentPageIndex] = transform(base)
+    }
 
     var showSignatureDialog by remember { mutableStateOf(false) }
     var containerSize by remember { mutableStateOf(IntSize.Zero) }
 
-    val basePicker = rememberLauncherForActivityResult(
+    val baseImagePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri: Uri? ->
         uri?.let {
             loadBitmapWithExif(context, it)?.let { bmp ->
-                baseBitmap = bmp
+                pageBitmaps.clear()
+                placementsByPage.clear()
+                pageBitmaps.add(bmp)
+                currentPageIndex = 0
+            }
+        }
+    }
+
+    val pdfDocumentPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        uri?.let {
+            val pages = renderPdfPagesToBitmaps(context, it)
+            if (pages.isNotEmpty()) {
+                pageBitmaps.clear()
+                placementsByPage.clear()
+                pageBitmaps.addAll(pages)
+                currentPageIndex = 0
+                Toast.makeText(context, "Đã tải PDF (${pages.size} trang)", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(context, "Không thể đọc tệp PDF này", Toast.LENGTH_SHORT).show()
             }
         }
     }
@@ -113,16 +150,14 @@ fun PdfSignerScreen() {
         uri?.let {
             loadBitmapWithExif(context, it)?.let { bmp ->
                 rawOverlayBitmap = bmp
-                normX = 0.65f
-                normY = 0.78f
-                overlayWidthRatio = 0.35f
-                rotationDeg = 0f
                 processedOverlayBitmap = if (removeWhiteBg) removeWhiteBackground(bmp) else bmp
+                if (!placementsByPage.containsKey(currentPageIndex)) {
+                    placementsByPage[currentPageIndex] = OverlayPlacement()
+                }
             }
         }
     }
 
-    // Lưu PDF ra thư mục Người dùng chọn (Save As)
     var pendingPdfFile by remember { mutableStateOf<File?>(null) }
     val savePdfLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/pdf")
@@ -152,14 +187,13 @@ fun PdfSignerScreen() {
                 .padding(horizontal = 12.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            // Hàng nút chọn ảnh & ký tay
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Button(
                     onClick = {
-                        basePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                        baseImagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                     },
                     modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(10.dp),
@@ -172,21 +206,39 @@ fun PdfSignerScreen() {
 
                 FilledTonalButton(
                     onClick = {
-                        overlayPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                        pdfDocumentPicker.launch(arrayOf("application/pdf"))
                     },
                     modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(10.dp),
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp)
                 ) {
+                    Icon(Icons.Default.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Mở file PDF", fontSize = 13.sp)
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilledTonalButton(
+                    onClick = {
+                        overlayPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                    },
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 9.dp)
+                ) {
                     Icon(Icons.Default.AddPhotoAlternate, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("2. Chèn ảnh", fontSize = 13.sp)
+                    Text("Chèn ảnh / chữ ký", fontSize = 13.sp)
                 }
 
                 FilledTonalButton(
                     onClick = { showSignatureDialog = true },
                     shape = RoundedCornerShape(10.dp),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 9.dp)
                 ) {
                     Icon(Icons.Default.Draw, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(4.dp))
@@ -194,7 +246,36 @@ fun PdfSignerScreen() {
                 }
             }
 
-            // Vùng hiển thị và kéo thả trực quan
+            if (pageBitmaps.size > 1) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color.White)
+                        .padding(horizontal = 8.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    IconButton(
+                        enabled = currentPageIndex > 0,
+                        onClick = { currentPageIndex-- }
+                    ) {
+                        Icon(Icons.Default.ChevronLeft, contentDescription = "Trang trước")
+                    }
+                    Text(
+                        "Trang ${currentPageIndex + 1} / ${pageBitmaps.size}",
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp
+                    )
+                    IconButton(
+                        enabled = currentPageIndex < pageBitmaps.lastIndex,
+                        onClick = { currentPageIndex++ }
+                    ) {
+                        Icon(Icons.Default.ChevronRight, contentDescription = "Trang sau")
+                    }
+                }
+            }
+
             Box(
                 modifier = Modifier
                     .weight(1f)
@@ -204,8 +285,8 @@ fun PdfSignerScreen() {
                     .onSizeChanged { containerSize = it },
                 contentAlignment = Alignment.Center
             ) {
-                val base = baseBitmap
-                if (base == null) {
+                val activePage = pageBitmaps.getOrNull(currentPageIndex)
+                if (activePage == null) {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         modifier = Modifier.padding(24.dp)
@@ -218,9 +299,10 @@ fun PdfSignerScreen() {
                         )
                         Spacer(Modifier.height(8.dp))
                         Text(
-                            "Chọn '1. Ảnh gốc' để bắt đầu",
+                            "Chọn '1. Ảnh gốc' hoặc 'Mở file PDF' để bắt đầu",
                             fontWeight = FontWeight.SemiBold,
-                            color = Color.DarkGray
+                            color = Color.DarkGray,
+                            textAlign = TextAlign.Center
                         )
                         Spacer(Modifier.height(4.dp))
                         Text(
@@ -232,11 +314,11 @@ fun PdfSignerScreen() {
                     }
                 } else if (containerSize.width > 0 && containerSize.height > 0) {
                     val scaleFit = min(
-                        containerSize.width.toFloat() / base.width.toFloat(),
-                        containerSize.height.toFloat() / base.height.toFloat()
+                        containerSize.width.toFloat() / activePage.width.toFloat(),
+                        containerSize.height.toFloat() / activePage.height.toFloat()
                     )
-                    val fittedW = (base.width * scaleFit).roundToInt()
-                    val fittedH = (base.height * scaleFit).roundToInt()
+                    val fittedW = (activePage.width * scaleFit).roundToInt()
+                    val fittedH = (activePage.height * scaleFit).roundToInt()
                     val density = androidx.compose.ui.platform.LocalDensity.current
 
                     Box(
@@ -246,32 +328,39 @@ fun PdfSignerScreen() {
                                 height = with(density) { fittedH.toDp() }
                             )
                             .background(Color.White)
-                            .pointerInput(processedOverlayBitmap) {
+                            .pointerInput(processedOverlayBitmap, currentPageIndex) {
                                 detectTransformGestures { _, pan, zoom, rotationChange ->
                                     if (processedOverlayBitmap != null && fittedW > 0 && fittedH > 0) {
-                                        normX = (normX + pan.x / fittedW).coerceIn(0f, 1f)
-                                        normY = (normY + pan.y / fittedH).coerceIn(0f, 1f)
-                                        overlayWidthRatio = (overlayWidthRatio * zoom).coerceIn(0.05f, 1.5f)
-                                        if (kotlin.math.abs(rotationChange) > 0.2f) {
-                                            rotationDeg = ((rotationDeg + rotationChange + 180f) % 360f) - 180f
+                                        updateCurrentPlacement { p ->
+                                            val newRot = if (abs(rotationChange) > 0.2f) {
+                                                ((p.rotationDeg + rotationChange + 180f) % 360f) - 180f
+                                            } else {
+                                                p.rotationDeg
+                                            }
+                                            p.copy(
+                                                normX = (p.normX + pan.x / fittedW).coerceIn(0f, 1f),
+                                                normY = (p.normY + pan.y / fittedH).coerceIn(0f, 1f),
+                                                widthRatio = (p.widthRatio * zoom).coerceIn(0.05f, 1.5f),
+                                                rotationDeg = newRot
+                                            )
                                         }
                                     }
                                 }
                             }
                     ) {
                         Image(
-                            bitmap = base.asImageBitmap(),
-                            contentDescription = "Ảnh gốc",
+                            bitmap = activePage.asImageBitmap(),
+                            contentDescription = "Trang tài liệu",
                             contentScale = ContentScale.FillBounds,
                             modifier = Modifier.fillMaxSize()
                         )
 
                         val overlay = processedOverlayBitmap
                         if (overlay != null) {
-                            val owPx = (fittedW * overlayWidthRatio).coerceAtLeast(16f)
+                            val owPx = (fittedW * currentPlacement.widthRatio).coerceAtLeast(16f)
                             val ohPx = owPx * (overlay.height.toFloat() / overlay.width.coerceAtLeast(1).toFloat())
-                            val leftPx = (normX * fittedW - owPx / 2f).roundToInt()
-                            val topPx = (normY * fittedH - ohPx / 2f).roundToInt()
+                            val leftPx = (currentPlacement.normX * fittedW - owPx / 2f).roundToInt()
+                            val topPx = (currentPlacement.normY * fittedH - ohPx / 2f).roundToInt()
 
                             Image(
                                 bitmap = overlay.asImageBitmap(),
@@ -284,8 +373,8 @@ fun PdfSignerScreen() {
                                         height = with(density) { ohPx.toDp() }
                                     )
                                     .graphicsLayer(
-                                        rotationZ = rotationDeg,
-                                        alpha = overlayAlpha
+                                        rotationZ = currentPlacement.rotationDeg,
+                                        alpha = currentPlacement.alpha
                                     )
                                     .border(1.5.dp, Color(0xFF007AFF), RoundedCornerShape(4.dp))
                             )
@@ -294,8 +383,7 @@ fun PdfSignerScreen() {
                 }
             }
 
-            // Bảng điều khiển chữ ký / ảnh chèn
-            if (rawOverlayBitmap != null) {
+            if (rawOverlayBitmap != null && pageBitmaps.isNotEmpty()) {
                 Card(
                     shape = RoundedCornerShape(12.dp),
                     colors = CardDefaults.cardColors(containerColor = Color.White),
@@ -325,18 +413,23 @@ fun PdfSignerScreen() {
                                 }
                             )
                             IconButton(onClick = {
-                                rawOverlayBitmap = null
-                                processedOverlayBitmap = null
+                                placementsByPage.remove(currentPageIndex)
+                                if (placementsByPage.isEmpty()) {
+                                    rawOverlayBitmap = null
+                                    processedOverlayBitmap = null
+                                }
                             }) {
-                                Icon(Icons.Default.Delete, contentDescription = "Xóa", tint = Color.Red)
+                                Icon(Icons.Default.Delete, contentDescription = "Xóa trên trang này", tint = Color.Red)
                             }
                         }
 
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text("Cỡ ảnh", fontSize = 12.sp, color = Color.Gray, modifier = Modifier.width(56.dp))
                             Slider(
-                                value = overlayWidthRatio,
-                                onValueChange = { overlayWidthRatio = it },
+                                value = currentPlacement.widthRatio,
+                                onValueChange = { newVal ->
+                                    updateCurrentPlacement { it.copy(widthRatio = newVal) }
+                                },
                                 valueRange = 0.05f..1.2f,
                                 modifier = Modifier.weight(1f)
                             )
@@ -345,12 +438,16 @@ fun PdfSignerScreen() {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text("Xoay", fontSize = 12.sp, color = Color.Gray, modifier = Modifier.width(56.dp))
                             Slider(
-                                value = rotationDeg,
-                                onValueChange = { rotationDeg = it },
+                                value = currentPlacement.rotationDeg,
+                                onValueChange = { newVal ->
+                                    updateCurrentPlacement { it.copy(rotationDeg = newVal) }
+                                },
                                 valueRange = -180f..180f,
                                 modifier = Modifier.weight(1f)
                             )
-                            TextButton(onClick = { rotationDeg = 0f }) {
+                            TextButton(onClick = {
+                                updateCurrentPlacement { it.copy(rotationDeg = 0f) }
+                            }) {
                                 Text("0°", fontSize = 12.sp)
                             }
                         }
@@ -358,8 +455,10 @@ fun PdfSignerScreen() {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text("Độ đậm", fontSize = 12.sp, color = Color.Gray, modifier = Modifier.width(56.dp))
                             Slider(
-                                value = overlayAlpha,
-                                onValueChange = { overlayAlpha = it },
+                                value = currentPlacement.alpha,
+                                onValueChange = { newVal ->
+                                    updateCurrentPlacement { it.copy(alpha = newVal) }
+                                },
                                 valueRange = 0.15f..1f,
                                 modifier = Modifier.weight(1f)
                             )
@@ -368,23 +467,24 @@ fun PdfSignerScreen() {
                 }
             }
 
-            // Hàng nút Xuất PDF (Chia sẻ Zalo/Mail hoặc Lưu thẳng vào máy)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Button(
                     onClick = {
-                        val base = baseBitmap ?: return@Button
+                        if (pageBitmaps.isEmpty()) return@Button
                         val pdfFile = renderAndCreatePdf(
-                            context, base, processedOverlayBitmap,
-                            normX, normY, overlayWidthRatio, rotationDeg, overlayAlpha
+                            context = context,
+                            pages = pageBitmaps.toList(),
+                            overlay = processedOverlayBitmap,
+                            placementsByPage = placementsByPage.toMap()
                         )
                         if (pdfFile != null) {
                             sharePdfFile(context, pdfFile)
                         }
                     },
-                    enabled = baseBitmap != null,
+                    enabled = pageBitmaps.isNotEmpty(),
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF34C759)),
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier
@@ -398,17 +498,19 @@ fun PdfSignerScreen() {
 
                 Button(
                     onClick = {
-                        val base = baseBitmap ?: return@Button
+                        if (pageBitmaps.isEmpty()) return@Button
                         val pdfFile = renderAndCreatePdf(
-                            context, base, processedOverlayBitmap,
-                            normX, normY, overlayWidthRatio, rotationDeg, overlayAlpha
+                            context = context,
+                            pages = pageBitmaps.toList(),
+                            overlay = processedOverlayBitmap,
+                            placementsByPage = placementsByPage.toMap()
                         )
                         if (pdfFile != null) {
                             pendingPdfFile = pdfFile
                             savePdfLauncher.launch(pdfFile.name)
                         }
                     },
-                    enabled = baseBitmap != null,
+                    enabled = pageBitmaps.isNotEmpty(),
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier
                         .weight(1f)
@@ -424,16 +526,16 @@ fun PdfSignerScreen() {
         SignaturePadDialog(
             onDismiss = { showSignatureDialog = false },
             onSave = { drawnBmp ->
-                if (baseBitmap == null) {
-                    baseBitmap = createBlankA4Bitmap()
+                if (pageBitmaps.isEmpty()) {
+                    pageBitmaps.add(createBlankA4Bitmap())
+                    currentPageIndex = 0
                 }
                 rawOverlayBitmap = drawnBmp
                 removeWhiteBg = false
                 processedOverlayBitmap = drawnBmp
-                normX = 0.65f
-                normY = 0.78f
-                overlayWidthRatio = 0.35f
-                rotationDeg = 0f
+                if (!placementsByPage.containsKey(currentPageIndex)) {
+                    placementsByPage[currentPageIndex] = OverlayPlacement()
+                }
                 showSignatureDialog = false
             }
         )
@@ -567,7 +669,35 @@ fun SignaturePadDialog(
     )
 }
 
-// --- Các hàm xử lý Ảnh & Tạo PDF gốc trên Android ---
+fun renderPdfPagesToBitmaps(context: Context, uri: Uri): List<Bitmap> {
+    var pfd: ParcelFileDescriptor? = null
+    var renderer: PdfRenderer? = null
+    return try {
+        pfd = context.contentResolver.openFileDescriptor(uri, "r") ?: return emptyList()
+        renderer = PdfRenderer(pfd)
+        val result = mutableListOf<Bitmap>()
+        val targetWidth = 1440
+
+        for (i in 0 until renderer.pageCount) {
+            renderer.openPage(i).use { page ->
+                val scale = targetWidth.toFloat() / page.width.coerceAtLeast(1).toFloat()
+                val w = (page.width * scale).roundToInt().coerceAtLeast(1)
+                val h = (page.height * scale).roundToInt().coerceAtLeast(1)
+                val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                val canvas = Canvas(bmp)
+                canvas.drawColor(AndroidColor.WHITE)
+                page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                result.add(bmp)
+            }
+        }
+        result
+    } catch (e: Exception) {
+        emptyList()
+    } finally {
+        try { renderer?.close() } catch (_: Exception) {}
+        try { pfd?.close() } catch (_: Exception) {}
+    }
+}
 
 fun loadBitmapWithExif(context: Context, uri: Uri): Bitmap? {
     return try {
@@ -624,43 +754,43 @@ fun createBlankA4Bitmap(): Bitmap {
 
 fun renderAndCreatePdf(
     context: Context,
-    base: Bitmap,
+    pages: List<Bitmap>,
     overlay: Bitmap?,
-    normX: Float,
-    normY: Float,
-    widthRatio: Float,
-    rotationDeg: Float,
-    alpha: Float
+    placementsByPage: Map<Int, OverlayPlacement>
 ): File? {
     return try {
-        val merged = Bitmap.createBitmap(base.width, base.height, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(merged)
-        canvas.drawBitmap(base, 0f, 0f, null)
-
-        if (overlay != null) {
-            val targetW = base.width * widthRatio
-            val scale = targetW / overlay.width.coerceAtLeast(1).toFloat()
-            val targetH = overlay.height * scale
-            val cx = normX * base.width
-            val cy = normY * base.height
-
-            val matrix = Matrix().apply {
-                postTranslate(-overlay.width / 2f, -overlay.height / 2f)
-                postScale(scale, scale)
-                postRotate(rotationDeg)
-                postTranslate(cx, cy)
-            }
-            val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
-                this.alpha = (alpha * 255).roundToInt().coerceIn(0, 255)
-            }
-            canvas.drawBitmap(overlay, matrix, paint)
-        }
-
         val pdfDoc = PdfDocument()
-        val pageInfo = PdfDocument.PageInfo.Builder(merged.width, merged.height, 1).create()
-        val page = pdfDoc.startPage(pageInfo)
-        page.canvas.drawBitmap(merged, 0f, 0f, null)
-        pdfDoc.finishPage(page)
+
+        pages.forEachIndexed { index, pageBmp ->
+            val merged = Bitmap.createBitmap(pageBmp.width, pageBmp.height, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(merged)
+            canvas.drawBitmap(pageBmp, 0f, 0f, null)
+
+            val placement = placementsByPage[index]
+            if (overlay != null && placement != null) {
+                val targetW = pageBmp.width * placement.widthRatio
+                val scale = targetW / overlay.width.coerceAtLeast(1).toFloat()
+                val cx = placement.normX * pageBmp.width
+                val cy = placement.normY * pageBmp.height
+
+                val matrix = Matrix().apply {
+                    postTranslate(-overlay.width / 2f, -overlay.height / 2f)
+                    postScale(scale, scale)
+                    postRotate(placement.rotationDeg)
+                    postTranslate(cx, cy)
+                }
+                val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+                    this.alpha = (placement.alpha * 255).roundToInt().coerceIn(0, 255)
+                }
+                canvas.drawBitmap(overlay, matrix, paint)
+            }
+
+            val pageInfo = PdfDocument.PageInfo.Builder(merged.width, merged.height, index + 1).create()
+            val pdfPage = pdfDoc.startPage(pageInfo)
+            pdfPage.canvas.drawBitmap(merged, 0f, 0f, null)
+            pdfDoc.finishPage(pdfPage)
+            merged.recycle()
+        }
 
         val pdfDir = File(context.cacheDir, "pdfs").apply { mkdirs() }
         val outFile = File(pdfDir, "TaiLieuDaKy-${System.currentTimeMillis() / 1000}.pdf")
