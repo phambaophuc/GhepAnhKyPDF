@@ -1,0 +1,36 @@
+name: Tao File Cai Dat Android (.apk)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Tai ma nguon
+        uses: actions/checkout@v4
+
+      - name: Cai dat JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Cai dat Gradle 8.7 & Bien dich file APK
+        uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.7'
+
+      - name: Chay lenh xuat APK da ky so san
+        run: gradle assembleRelease --no-daemon
+
+      - name: Doi ten file APK gon dep
+        run: cp app/build/outputs/apk/release/app-release.apk GhepAnhKyPDF.apk
+
+      - name: Xuat file GhepAnhKyPDF.apk de tai ve dien thoai
+        uses: actions/upload-artifact@v4
+        with:
+          name: GhepAnhKyPDF-File-Cai-Dat-Android-APK
+          path: GhepAnhKyPDF.apk
